@@ -1,3 +1,12 @@
+#ifndef NanoMETXYCorr_METPhi_hpp
+#define NanoMETXYCorr_METPhi_hpp
+
+#include <cmath>
+#include <utility>
+
+#include "TMath.h"
+#include "TString.h"
+
 // Script taken from https://lathomas.web.cern.ch/METStuff/XYCorrections/XYMETCorrection_withUL17andUL18andUL16.h as recommended by JetMET
 // twiki here: https://twiki.cern.ch/twiki/bin/viewauth/CMS/MissingETRun2Corrections#Uncertainty_related_to_Uncluster
 // Taken March 2026 for Run 2 MET XY corrections (MET-phi modulation)
@@ -18,7 +27,7 @@ enum TheRunEra{
   yUL2018MC
 };
 
-std::pair<double,double> METXYCorr_Met_MetPhi(double uncormet, double uncormet_phi, int runnb, TString year, bool isMC, int npv, bool isUL =false,bool ispuppi=false){
+inline std::pair<double,double> METXYCorr_Met_MetPhi(double uncormet, double uncormet_phi, int runnb, const TString& year, bool isMC, int npv, bool isUL =false,bool ispuppi=false){
 
   std::pair<double,double>  TheXYCorr_Met_MetPhi(uncormet,uncormet_phi);
   
@@ -280,16 +289,12 @@ std::pair<double,double> METXYCorr_Met_MetPhi(double uncormet, double uncormet_p
   double CorrectedMET_y = uncormet *sin( uncormet_phi)+METycorr;
 
   double CorrectedMET = sqrt(CorrectedMET_x*CorrectedMET_x+CorrectedMET_y*CorrectedMET_y);
-  double CorrectedMETPhi;
-  if(CorrectedMET_x==0 && CorrectedMET_y>0) CorrectedMETPhi = TMath::Pi();
-  else if(CorrectedMET_x==0 && CorrectedMET_y<0 )CorrectedMETPhi = -TMath::Pi();
-  else if(CorrectedMET_x >0) CorrectedMETPhi = TMath::ATan(CorrectedMET_y/CorrectedMET_x);
-  else if(CorrectedMET_x <0&& CorrectedMET_y>0) CorrectedMETPhi = TMath::ATan(CorrectedMET_y/CorrectedMET_x) + TMath::Pi();
-  else if(CorrectedMET_x <0&& CorrectedMET_y<0) CorrectedMETPhi = TMath::ATan(CorrectedMET_y/CorrectedMET_x) - TMath::Pi();
-  else CorrectedMETPhi =0;
+  double CorrectedMETPhi = TMath::ATan2(CorrectedMET_y, CorrectedMET_x);
 
   TheXYCorr_Met_MetPhi.first= CorrectedMET;
   TheXYCorr_Met_MetPhi.second= CorrectedMETPhi;
   return TheXYCorr_Met_MetPhi;
 
 }
+
+#endif  // NanoMETXYCorr_METPhi_hpp

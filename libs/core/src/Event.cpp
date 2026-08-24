@@ -29,7 +29,43 @@ Event::Event() {
 
 Event::~Event() {}
 
-void Event::Reset() { extraCollections.clear(); }
+void Event::Reset() {
+  extraCollections.clear();
+  // Clearing just the type marker (not the value maps) is enough to hide a stale
+  // Set()/SetVector() from a previous event, since HasCustomValue() checks this map.
+  customValuesTypes.clear();
+  // Physics objects are reused across events just like the event itself, so their custom values
+  // have to be dropped here as well.
+  PhysicsObject::ClearAllCustomValues();
+  metUpdatedBranchName.clear();
+}
+
+void Event::UpdateMetVariables(string newBranchName, float pt, float phi) {
+  Set<float>(newBranchName + "_pt", pt);
+  Set<float>(newBranchName + "_phi", phi);
+  metUpdatedBranchName = newBranchName;
+}
+
+string Event::GetUpdatedMetBranchName() {
+  if (!metUpdatedBranchName.empty()) {
+    return metUpdatedBranchName;
+  }
+  return metBranchName; 
+}
+
+float Event::GetMetPt() { 
+  if (!metUpdatedBranchName.empty()) {
+    return GetFloat(metUpdatedBranchName + "_pt");
+  }
+  return GetFloat(metBranchName + "_pt"); 
+}
+
+float Event::GetMetPhi() { 
+  if (!metUpdatedBranchName.empty()) {
+    return GetFloat(metUpdatedBranchName + "_phi");
+  }
+  return GetFloat(metBranchName + "_phi"); 
+}
 
 void Event::UpdateMetVariables(string newBranchName, float pt, float phi) {
   SetFloat(newBranchName + "_pt", pt);
