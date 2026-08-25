@@ -8,8 +8,9 @@ import ROOT
 
 class Styler:
 
-  def __init__(self, config):
-    self.config = config
+  def __init__(self, config=None):
+    if config != None:
+      self.config = config
 
     self.topMargin = 0.06
     self.bottomMargin = 0.12
@@ -287,6 +288,10 @@ class Styler:
 
       plot.GetYaxis().SetTitle("Data/MC" if is_ratio else hist.y_label)
       plot.GetYaxis().SetTitleSize(self.labelFontSize)
+      plot.GetYaxis().SetTitleOffset(1.7)
+      if is_ratio:
+        plot.GetYaxis().SetTitleSize(19)
+        plot.GetYaxis().SetTitleOffset(1.8)
 
       plot.GetYaxis().SetLabelSize(self.labelFontSize)
 

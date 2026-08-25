@@ -156,8 +156,8 @@ void ScaleFactorsManager::ReadScaleFactors() {
       corrections[name] = cset->at(values["type"]);
       correctionsExtraArgs[name] = extraArgs;
     } catch (out_of_range& e) {
-      fatal() << "Incorrect correction type: " << values["type"] << endl;
-      fatal() << "Available corrections: " << endl;
+      fatal() << "1 Incorrect correction type: " << values["type"] << endl;
+      fatal() << "1 Available corrections: " << endl;
       for (auto& [name, corr] : *cset) fatal() << name << endl;
       exit(1);
     }
@@ -255,8 +255,8 @@ void ScaleFactorsManager::ReadJetEnergyCorrections() {
         corrections[unc_name] = cset->at(unc_type);
         correctionsExtraArgs[unc_name] = values;
       } catch (std::out_of_range& e) {
-        fatal() << "Incorrect correction type: " << unc_type << endl;
-        fatal() << "Available corrections: " << endl;
+        fatal() << "3 Incorrect correction type: " << unc_type << endl;
+        fatal() << "3 Available corrections: " << endl;
         for (auto& [name, corr] : *cset) fatal() << name << endl;
         exit(1);
       }
