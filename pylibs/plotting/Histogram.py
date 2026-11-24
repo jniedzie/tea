@@ -47,6 +47,7 @@ class Histogram:
   allow_empty: bool = False
   # Relabel stored log10(x) coordinates as x; bins and limits stay in log10(x).
   de_loggify_x_axis: bool = False
+  legend_outside: bool = False
 
   def __post_init__(self):
     if self.de_loggify_x_axis and (self.log_x or self.bin_labels):

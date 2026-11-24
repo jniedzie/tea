@@ -583,9 +583,10 @@ class HistogramPlotter:
         warn(f"Skipping plot {hist.getName()}: no selected sample has drawable entries.")
         continue
       has_categorical_labels = bool(self.styler.categoricalLabels(sources))
+      needs_legend_column = hist.legend_outside and self.styler.plotMargins is None and not self.show_ratios
       canvas_size = (
         getattr(self.config, "categorical_canvas_size", self.config.canvas_size)
-        if has_categorical_labels
+        if has_categorical_labels or needs_legend_column
         else self.config.canvas_size
       )
       canvas = TCanvas(hist.getName(), hist.getName(), canvas_size[0], canvas_size[1])

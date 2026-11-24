@@ -301,8 +301,7 @@ class Styler:
   def preparePlotLayout(self, hist, sources, canvas, has_ratio=False, legends=()):
     """Only the bottom margin depends on this plot's tick labels and title."""
     canvas.cd()
-    # A categorical plot can opt into its own canvas and external legend.
-    # Restore the shared continuous layout before sizing each new plot.
+    # Restore the shared margins before sizing each new plot.
     if self.plotMargins is None:
       self.leftMargin = self.sharedLayoutMargins["left"]
       self.rightMargin = self.sharedLayoutMargins["right"]
@@ -313,8 +312,9 @@ class Styler:
       for x, label in self.categoricalLabels(sources)
       if (hist.x_min is None or x >= hist.x_min) and (hist.x_max is None or x <= hist.x_max)
     ]
-    if labels and getattr(self.config, "categorical_legend_outside", False) and not has_ratio:
-      self.__configureCategoricalLegendLayout(hist, sources, canvas, legends)
+    categorical_legend_outside = labels and getattr(self.config, "categorical_legend_outside", False)
+    if not has_ratio and (getattr(hist, "legend_outside", False) or categorical_legend_outside):
+      self.__configureOutsideLegendLayout(hist, sources, canvas, legends)
     height = max(1, canvas.GetWh())
     title_height = self.__textHeight(hist.x_label, 43, self.labelFontSize) if hist.x_label else 0
     if labels:
@@ -331,8 +331,8 @@ class Styler:
     # frame. Numeric plots keep the established 30 percent ratio pad.
     self.ratioPadFraction = max(0.3, bottom + 0.16) if has_ratio else 0.3
 
-  def __configureCategoricalLegendLayout(self, hist, sources, canvas, legends):
-    """Reserve a measured right column without changing fonts or category bins."""
+  def __configureOutsideLegendLayout(self, hist, sources, canvas, legends):
+    """Reserve a measured right column without changing the data axes."""
     if self.plotMargins is not None:
       return
     width, height = max(1, canvas.GetWw()), max(1, canvas.GetWh())
@@ -368,7 +368,7 @@ class Styler:
     label_gap = (self.labelFontSize + 12) / width
     self.rightMargin = outer_margin + column_width + label_gap if visible else outer_margin
     if self.leftMargin + self.rightMargin >= 0.9:
-      raise ValueError("Categorical legend leaves too little plot width; increase categorical_canvas_size")
+      raise ValueError("Outside legend leaves too little plot width; increase the canvas size")
     for legend in visible:
       # Before its first Paint(), TPave initializes NDC from the constructor's
       # stored X coordinates. Set both forms so the first Draw honors the new
@@ -663,7 +663,7 @@ class Styler:
     # fraction of the existing span. Never add more than two decades solely
     # for a legend; a tall legend needs horizontal whitespace instead.
     y_extension_penalty = 1.75 if hist.log_y else 1.25
-    x_range_is_fixed = hist.x_max is not None if grow_x_upper else hist.x_min is not None
+    x_range_is_fixed = getattr(hist, "show_full_x_range", False) or (hist.x_max if grow_x_upper else hist.x_min) is not None
     x_extensions = (0.0,) if x_range_is_fixed else extensions
     transform_y = math.log10 if hist.log_y else lambda value: value
     low, high = transform_y(y_min), transform_y(y_max)
@@ -936,14 +936,17 @@ class Styler:
 
     # Histogram booking often reserves a broad diagnostic domain.  Frame the
     # populated bins instead; an empty histogram still falls back to booking.
-    if occupied_x_ranges and not getattr(hist, "show_full_x_range", False):
+    show_full_x_range = getattr(hist, "show_full_x_range", False)
+    if occupied_x_ranges and not show_full_x_range:
       x_min = min(x_range[0] for x_range in occupied_x_ranges)
       x_max = max(x_range[1] for x_range in occupied_x_ranges)
     else:
       x_min = min(h.GetXaxis().GetXmin() for h in source_histograms)
       x_max = max(h.GetXaxis().GetXmax() for h in source_histograms)
     if not has_categorical_labels and (hist.x_min is None or hist.x_max is None):
-      if x_min <= 0 or x_max <= 0:
+      if show_full_x_range:
+        automatic_x_min, automatic_x_max = x_min, x_max
+      elif x_min <= 0 or x_max <= 0:
         padding = 0.05 * (x_max - x_min) if x_max != x_min else max(abs(x_min) * 0.1, 0.1)
         automatic_x_min = x_min - padding
         automatic_x_max = x_max + padding
