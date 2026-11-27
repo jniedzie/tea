@@ -517,10 +517,22 @@ class Styler:
     pad.cd()
     pad.Update()
     xmin, xmax = pad.GetUxmin(), pad.GetUxmax()
+    # ROOT's logarithmic axis labels only powers of ten by default. Label
+    # the ticks explicitly when the physical display spans a fraction of one.
+    narrow_range = xmax - xmin < 0.5
+    major_divisions = 6
+    axis_limits = (xmin, xmax) if narrow_range else (10.0**xmin, 10.0**xmax)
+    divisions = 200 + major_divisions if narrow_range else 510
+    axis_option = "N" if narrow_range else "G"
     # TGaxis takes physical y coordinates even when the pad stores log10(y).
-    for y, options in ((pad.GetUymin(), "G" if show_labels else "GU"), (pad.GetUymax(), "G-U")):
+    for y, labels, top in ((pad.GetUymin(), show_labels, False), (pad.GetUymax(), False, True)):
       y = pad.PadtoY(y)
-      axis = ROOT.TGaxis(xmin, y, xmax, y, 10.0**xmin, 10.0**xmax, 510, options)
+      options = axis_option + ("-" if top else "") + ("" if labels else "U")
+      axis = ROOT.TGaxis(xmin, y, xmax, y, *axis_limits, divisions, options)
+      if narrow_range and labels:
+        for tick in range(major_divisions + 1):
+          coordinate = xmin + tick * (xmax - xmin) / major_divisions
+          axis.ChangeLabel(tick + 1, -1, -1, -1, -1, -1, f"{10.0**coordinate:.3g}")
       axis.SetLabelFont(43)
       axis.SetLabelSize(self.labelFontSize)
       axis.SetLabelOffset(0.007)
