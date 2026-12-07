@@ -24,6 +24,7 @@ class HistogramGroup2D:
   palette: int = ROOT.kBird
   alpha: float = 0.6
   draw_heatmap: bool = True
+  show_colorbar: bool = True
   show_contours: bool | None = None
   contour_color: int | None = None
 
@@ -231,8 +232,10 @@ class GroupedHistogram2DPlotter:
       and groups[0][0].alpha == 1.0
       and groups[0][0].show_contours is False
     )
-    column_width = 0 if compact else 160
-    width = size[0] + column_width * len(heatmaps)
+    colorbars = [(group, item) for group, item in heatmaps if group.show_colorbar]
+    attached_colorbar = len(colorbars) == 1
+    column_width = 0 if attached_colorbar else 160
+    width = size[0] + column_width * len(colorbars)
     name = hist.getOutputName() + ("" if compact else "_grouped")
     canvas = ROOT.TCanvas(f"{name}_{next(_ids)}", hist.title, width, size[1])
     canvas.SetCanvasSize(width, size[1])
@@ -240,7 +243,7 @@ class GroupedHistogram2DPlotter:
     plot.SetNumber(1)
     plot.Draw()
     plot.cd()
-    self.styler.setup_2d_pad(plot, square_frame=hist.comparable_axes, with_colorbar=compact)
+    self.styler.setup_2d_pad(plot, square_frame=hist.comparable_axes, with_colorbar=attached_colorbar)
     plot.SetLogx(hist.log_x)
     plot.SetLogy(hist.log_y)
     plot.SetLogz(hist.log_z and bool(heatmaps))
@@ -278,7 +281,7 @@ class GroupedHistogram2DPlotter:
     for group, item in heatmaps:
       opaque, transparent = palettes[group.name]
       self.palette_exec(opaque if compact else transparent)
-      item.Draw("COLZ SAME" if compact else "COL1 SAME")
+      item.Draw("COLZ SAME" if attached_colorbar and group.show_colorbar else "COL1 SAME")
       swatch = ROOT.TBox()
       swatch.SetFillColor(opaque[len(opaque) // 2] if group.palette == ROOT.kGreyScale else opaque[-1])
       swatch.SetFillStyle(1001)
@@ -353,11 +356,11 @@ class GroupedHistogram2DPlotter:
       diagonal.Draw("same")
       self.retained.append(diagonal)
     plot.RedrawAxis()
-    if not compact:
+    if not compact and getattr(self.config, "show_legend_2D", True):
       legend.Draw()
     self.retained.extend((plot, legend))
     self.palette_exec(saved_palette)
-    for index, (group, item) in enumerate([] if compact else heatmaps):
+    for index, (group, item) in enumerate([] if attached_colorbar else colorbars):
       opaque, _ = palettes[group.name]
       canvas.cd()
       bar_pad = ROOT.TPad(
@@ -382,6 +385,8 @@ class GroupedHistogram2DPlotter:
       caption.SetTextFont(42)
       caption.SetTextSize(20 / column_width)
       caption.Draw()
+      if caption.GetXsize() > 0.9:
+        caption.SetTextSize(caption.GetTextSize() * 0.9 / caption.GetXsize())
       self.retained.extend((bar_pad, bar_hist, palette, caption))
       self.palette_exec(saved_palette)
     canvas.cd()
