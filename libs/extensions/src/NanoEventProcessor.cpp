@@ -102,7 +102,7 @@ map<string, float> NanoEventProcessor::GetL1PreFiringWeight(const std::shared_pt
 
   auto extraArgs = scaleFactors[name];
 
-  weights["systematic"] = applyScaleFactors[name][0] ? event->Get(name + "_" + extraArgs["systematic"]) : 1.0;
+  weights["systematic"] = applyScaleFactors[name][0] ? (float)event->Get(name + "_" + extraArgs["systematic"]) : 1.0f;
 
   if (!applyScaleFactors[name][1]) { return weights; }
 
@@ -223,7 +223,7 @@ map<string, float> NanoEventProcessor::GetDSAMuonEfficiencyScaleFactors(const sh
   auto &scaleFactorsManager = ScaleFactorsManager::GetInstance();
   bool firstIteration = true;
   for (auto muon : *muonCollection) {
-    vector<CorrectionArgType> args = {(double)muon->Get("pt")};
+    vector<CorrectionArgType> args = {(float)muon->Get("pt")};
     // vector<CorrectionArgType> args = {(double)muon->Get("pt"), (double)fabs(muon->GetAs<float>("dxyPVTraj"))};
     if (firstIteration) {
       auto weights_setup = scaleFactorsManager.GetCustomScaleFactors("DSAEff", args);

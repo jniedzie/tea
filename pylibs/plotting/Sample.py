@@ -40,7 +40,8 @@ class Sample:
 
   def __post_init__(self):
     if self.cross_sections is not None and self.cross_section < 0:
-      name = self.name.replace("signal_", "")
+      s = self.name.replace("signal_", "")
+      name = s.rsplit("_", 1)[0]
 
       for key, cross_section in self.cross_sections.items():
         if name in key:
