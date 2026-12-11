@@ -2,7 +2,7 @@ import ROOT
 from ROOT import TColor
 from Sample import Sample, SampleType
 from Legend import Legend
-from Histogram import Histogram, Histogram2D
+from Histogram import Histogram, Histogram2D, Profile2D
 from HistogramNormalizer import NormalizationType
 from CmsLabelsManager import CmsLabel
 
@@ -79,35 +79,44 @@ samples = (
 # custom_stacks_order = ("DY", "tt", "ttZ", "data")
 
 y_label = "# events (2018)"
-
+# fmt: off
 histograms = (
-  #           name                  title logx, logy    norm_type                       rebin xmin   xmax  ymin    ymax,    xlabel                ylabel            suffix
-  Histogram("Event_nMuon", "", False, False, NormalizationType.to_data, 1, 0, 20, 1e1, 5e4, "Number of muons", y_label),
-  Histogram(
-    "Event_nMuon", "", False, True, NormalizationType.to_data, 1, 0, 20, 1e1, 1e9, "Number of muons", y_label, "_log"
-  ),
-  Histogram("Muon_pt", "", False, True, NormalizationType.to_data, 5, 0, 500, 1e-2, 1e3, "p_{T}^{#mu} [GeV]", y_label),
-  Histogram(
-    "Muon_eta", "", False, False, NormalizationType.to_data, 10, -3.5, 3.5, 1e0, 1e3, "#eta^{#mu}", y_label, "_log"
-  ),
-  Histogram("Muon_eta", "", True, False, NormalizationType.to_data, 10, -3.5, 3.5, 1e0, 1e3, "#eta^{#mu}", y_label),
-  Histogram(
-    "Event_nGoodLeptons", "", True, False, NormalizationType.to_data, 1, 0, 30, 1e0, 1e9, "Number of jets", y_label
-  ),
-  Histogram(
-    "GoodLeptons_pt", "", True, False, NormalizationType.to_data, 5, 0, 500, 10, 1e8, "p_{T}^{j} [GeV]", y_label
-  ),
-  Histogram(
-    "GoodLeptons_eta", "", True, False, NormalizationType.to_data, 10, -3.5, 3.5, 1e0, 1e10, "#eta^{j}", y_label
-  ),
-  Histogram("cutFlow", "", True, False, NormalizationType.to_data, 1, 0, 8, 1e2, 1e6, "Selection", "#sum genWeight"),
+  # name                  title  logx   logy   norm_type                  rebin  xmin  xmax  ymin  ymax  xlabel               ylabel            suffix
+  Histogram("Event_nMuon"       , ""   , False, False, NormalizationType.to_data,     1,    0,   20,  1e1,  5e4, "Number of muons"  , y_label         ),
+  Histogram("Event_nMuon"       , ""   , False, True , NormalizationType.to_data,     1,    0,   20,  1e1,  1e9, "Number of muons"  , y_label         , "_log"),
+  Histogram("Muon_pt"           , ""   , False, True , NormalizationType.to_data,     5,    0,  500, 1e-2,  1e3, "p_{T}^{#mu} [GeV]", y_label         ),
+  Histogram("Muon_eta"          , ""   , False, False, NormalizationType.to_data,    10, -3.5,  3.5,  1e0,  1e3, "#eta^{#mu}"       , y_label         , "_log"),
+  Histogram("Muon_eta"          , ""   , True , False, NormalizationType.to_data,    10, -3.5,  3.5,  1e0,  1e3, "#eta^{#mu}"       , y_label         ),
+  Histogram("Event_nGoodLeptons", ""   , True , False, NormalizationType.to_data,     1,    0,   30,  1e0,  1e9, "Number of jets"   , y_label         ),
+  Histogram("GoodLeptons_pt"    , ""   , True , False, NormalizationType.to_data,     5,    0,  500,   10,  1e8, "p_{T}^{j} [GeV]"  , y_label         ),
+  Histogram("GoodLeptons_eta"   , ""   , True , False, NormalizationType.to_data,    10, -3.5,  3.5,  1e0, 1e10, "#eta^{j}"         , y_label         ),
+  Histogram("cutFlow"           , ""   , True , False, NormalizationType.to_data,     1,    0,    8,  1e2,  1e6, "Selection"        , "#sum genWeight"),
 )
+# fmt: on
 
 histograms2D = (
-  #           name              title                rebin  xmin    xmax       ymin   ymax     zmin zmax xlabel               ylabel                        zlabel
-  # Histogram2D("hit_xy",         "hit_xy"          , 1, 1, -15     , 15      , -15   , 15    , 0,  1e5, "x"             , "y"                         , "Counts"),
-  # Histogram2D("time_vs_toa",    "time_vs_toa"     , 1, 1, -10     , 100     , -10   , 2000  , 0,  1e3, "Time (ns)"     , "Time of Arrival (ToA)"     , "Counts"),
+  # Set comparable_axes=True when x and y use equal ranges and should share a square scale.
+  # Histogram2D(
+  #   name="hit_xy", title="hit_xy", x_rebin=1, y_rebin=1,
+  #   x_min=-15, x_max=15, y_min=-15, y_max=15, z_min=0, z_max=1e5,
+  #   x_label="x", y_label="y", z_label="Counts", comparable_axes=True,
+  # ),
+  # Histogram2D(
+  #   name="time_vs_toa", title="time_vs_toa", x_rebin=1, y_rebin=1,
+  #   x_min=-10, x_max=100, y_min=-10, y_max=2000, z_min=0, z_max=1e3,
+  #   x_label="Time (ns)", y_label="Time of Arrival (ToA)", z_label="Counts",
+  # ),
 )
+
+profiles2D = (
+  # Profile2D(
+  #   name="profiles/response", title="Response", x_rebin=1, y_rebin=1,
+  #   x_label="x", y_label="y", z_label="Mean response",
+  # ),
+)
+
+# show_grid_2D = True
+# show_y_equals_x_2D = True  # Draw y=x on Histogram2D/Profile2D entries with comparable_axes=True.
 
 legend_width = 0.15
 legend_min_x = 0.40
@@ -142,6 +151,9 @@ plotting_options = {
   SampleType.signal: "nostack e",
   SampleType.data: "nostack pe",
 }
+
+# Draw statistical error bars on signal curves; automatic ranges include them.
+show_signal_stat_uncertainty = False
 
 output_formats = ["pdf", ".png"]
 

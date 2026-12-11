@@ -1,4 +1,4 @@
-from Logger import warn, info, fatal
+from Logger import warn, fatal
 from Sample import Sample, SampleType
 from HistogramNormalizer import HistogramNormalizer, NormalizationType
 from DatacardsProcessor import DatacardsProcessor
@@ -8,7 +8,6 @@ from ABCDHelper import ABCDHelper
 import ROOT
 
 import copy
-import os
 
 
 class HistogramsManager:
@@ -28,12 +27,6 @@ class HistogramsManager:
     self.backgrounds_included = any(sample.type == SampleType.background for sample in self.config.samples)
 
     self.histosamples = []
-
-    if not os.path.exists(os.path.dirname(self.config.datacards_output_path)):
-      os.makedirs(os.path.dirname(self.config.datacards_output_path))
-
-    if not os.path.exists(os.path.dirname(self.config.plots_output_path)):
-      os.makedirs(os.path.dirname(self.config.plots_output_path))
 
   def addHistosample(self, hist, sample):
     file = self.__get_file(sample)
@@ -55,7 +48,6 @@ class HistogramsManager:
       self.stacks[sample.type][hist.getName()].Add(hist.hist)
 
   def saveDatacards(self):
-
     # turn histosamples (tuple) into a dictionary (hist_name, sample_name -> hist, sample)
     obs_histosample = None
     signal_histosample = None
@@ -74,11 +66,11 @@ class HistogramsManager:
         signal_histosample = (hist, sample)
       elif sample.type == SampleType.background:
         n_entries = hist.hist.GetEntries()
-        if n_entries < self.config.exclude_backgrounds_for_years[sample.year]:
+        if n_entries < getattr(self.config, "exclude_backgrounds_for_years", {}).get(sample.year, 0):
           warn(
             (
               f"Histogram {sample.name} has less than "
-              f"{self.config.exclude_backgrounds_for_years[sample.year]} entries and will be excluded."
+              f"{getattr(self.config, 'exclude_backgrounds_for_years', {}).get(sample.year, 0)} entries and will be excluded."
             )
           )
           continue
@@ -89,14 +81,14 @@ class HistogramsManager:
     if obs_histosample is None:
       obs_histosample = self.__get_backgrounds_sum_hist(background_histosamples)
 
-    self.datacardsProcessor.create_new_datacard(
+    return self.datacardsProcessor.create_new_datacard(
       hist_name,
       obs_histosample,
       background_histosamples,
       signal_histosample,
       self.config.nuisances,
       self.input_files,
-      self.config.add_uncertainties_on_zero,
+      getattr(self.config, "add_uncertainties_on_zero", False),
     )
 
   def __get_backgrounds_sum_hist(self, hists):
@@ -107,7 +99,7 @@ class HistogramsManager:
       else:
         backgrounds_sum_hist.Add(hist.hist)
 
-    if backgrounds_sum_hist is None and self.config.do_abcd:
+    if backgrounds_sum_hist is None and getattr(self.config, "do_abcd", False):
       warn("No background histograms found, creating a dummy histogram for ABCD method")
       backgrounds_sum_hist = ROOT.TH2D()
       backgrounds_sum_hist.Fill(0.0, 1e-99)
@@ -130,7 +122,7 @@ class HistogramsManager:
         rebin=self.config.rebin if hasattr(self.config, "rebin") else 1,
       )
 
-    sample = Sample(name="bkg", type=SampleType.background)
+    sample = Sample(name="data_obs", type=SampleType.data)
 
     hist.set_hist(backgrounds_sum_hist)
     # hist.setup(sample)
@@ -145,6 +137,8 @@ class HistogramsManager:
     return hists_dict
 
   def __get_file(self, sample):
+    if sample.name in self.input_files:
+      return self.input_files[sample.name]
     try:
       file = ROOT.TFile.Open(sample.file_path, "READ")
     except OSError:

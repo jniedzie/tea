@@ -27,11 +27,23 @@ HistogramsHandler::HistogramsHandler() {
   } catch (const Exception &e) {}
 
   try {
+    config.GetHistogramsParams(irregularHistParams, "irregularDefaultHistParams");
+  } catch (const Exception &e) {}
+
+  try {
     config.GetHistogramsParams(histParams2D, "histParams2D");
   } catch (const Exception &e) {}
 
   try {
     config.GetHistogramsParams(irregularHistParams2D, "irregularHistParams2D");
+  } catch (const Exception &e) {}
+
+  try {
+    config.GetHistogramsParams(profile2DParams, "profile2DParams");
+  } catch (const Exception &e) {}
+
+  try {
+    config.GetHistogramsParams(irregularProfile2DParams, "irregularProfile2DParams");
   } catch (const Exception &e) {}
 
   try {
@@ -73,9 +85,23 @@ void HistogramsHandler::SetupHistograms() {
                  params.binEdgesY.size() - 1, &params.binEdgesY[0]);
   }
 
+  for (auto &[title, params] : profile2DParams) {
+    histogramDirectories[title] = params.directory;
+    profiles2D[make_pair(title, "")] = new TProfile2D(title.c_str(), title.c_str(), params.nBinsX, params.minX,
+                                                      params.maxX, params.nBinsY, params.minY, params.maxY);
+  }
+
+  for (auto &[title, params] : irregularProfile2DParams) {
+    histogramDirectories[title] = params.directory;
+    profiles2D[make_pair(title, "")] =
+        new TProfile2D(title.c_str(), title.c_str(), params.binEdgesX.size() - 1, params.binEdgesX.data(),
+                       params.binEdgesY.size() - 1, params.binEdgesY.data());
+  }
+
   // copy names of all histograms to unfilledHistograms vector
   for (auto &[names, hist] : histograms1D) { unfilledHistograms.push_back(names.first); }
   for (auto &[names, hist] : histograms2D) { unfilledHistograms.push_back(names.first); }
+  for (auto &[names, profile] : profiles2D) { unfilledHistograms.push_back(names.first); }
 }
 
 void HistogramsHandler::SetupSFvariationHistograms() {
@@ -127,9 +153,39 @@ void HistogramsHandler::SetupSFvariationHistograms() {
                    params.binEdgesY.size() - 1, &params.binEdgesY[0]);
     }
   }
+
+  SetupProfile2DVariations();
 }
 
-void HistogramsHandler::SetEventWeights(map<string, float> weights) {
+void HistogramsHandler::SetupProfile2DVariations() {
+  for (auto &[title, params] : profile2DParams) {
+    if (find(SFvariationVariables.begin(), SFvariationVariables.end(), title) == SFvariationVariables.end()) {
+      continue;
+    }
+    for (auto &[sfName, weight] : eventWeights) {
+      if (sfName == "default") { continue; }
+      string titlesf = title + "_" + sfName;
+      profiles2D[make_pair(title, sfName)] =
+          new TProfile2D(titlesf.c_str(), titlesf.c_str(), params.nBinsX, params.minX, params.maxX, params.nBinsY,
+                         params.minY, params.maxY);
+    }
+  }
+
+  for (auto &[title, params] : irregularProfile2DParams) {
+    if (find(SFvariationVariables.begin(), SFvariationVariables.end(), title) == SFvariationVariables.end()) {
+      continue;
+    }
+    for (auto &[sfName, weight] : eventWeights) {
+      if (sfName == "default") { continue; }
+      string titlesf = title + "_" + sfName;
+      profiles2D[make_pair(title, sfName)] =
+          new TProfile2D(titlesf.c_str(), titlesf.c_str(), params.binEdgesX.size() - 1, params.binEdgesX.data(),
+                         params.binEdgesY.size() - 1, params.binEdgesY.data());
+    }
+  }
+}
+
+void HistogramsHandler::SetEventWeights(map<string, double> weights) {
   eventWeights = weights;
   if (!sfSetup) {
     SetupSFvariationHistograms();
@@ -153,10 +209,10 @@ void HistogramsHandler::Fill(string name, double value) {
   }
 }
 
-void HistogramsHandler::Fill(string name, double valueX, double valueY) {
+void HistogramsHandler::Fill(string name, double x, double y) {
   double weight = eventWeights["default"];
   CheckHistogram2D(name, "");
-  histograms2D[make_pair(name, "")]->Fill(valueX, valueY, weight);
+  histograms2D[make_pair(name, "")]->Fill(x, y, weight);
 
   RemoveFromUnfilled(name);
 
@@ -164,13 +220,40 @@ void HistogramsHandler::Fill(string name, double valueX, double valueY) {
   for (auto &[sfName, weight] : eventWeights) {
     if (sfName == "default") { continue; }
     CheckHistogram2D(name, sfName);
-    histograms2D[make_pair(name, sfName)]->Fill(valueX, valueY, weight);
+    histograms2D[make_pair(name, sfName)]->Fill(x, y, weight);
+  }
+}
+
+void HistogramsHandler::Fill(string name, double x, double y, double profileValue) {
+  double weight = eventWeights["default"];
+  CheckProfile2D(name, "");
+  profiles2D[make_pair(name, "")]->Fill(x, y, profileValue, weight);
+
+  RemoveFromUnfilled(name);
+
+  if (find(SFvariationVariables.begin(), SFvariationVariables.end(), name) == SFvariationVariables.end()) { return; }
+  for (auto &[sfName, variationWeight] : eventWeights) {
+    if (sfName == "default") { continue; }
+    CheckProfile2D(name, sfName);
+    profiles2D[make_pair(name, sfName)]->Fill(x, y, profileValue, variationWeight);
   }
 }
 
 void HistogramsHandler::FillUnweighted(string name, double value) {
   CheckHistogram(name, "");
   histograms1D[make_pair(name, "")]->Fill(value);
+  RemoveFromUnfilled(name);
+}
+
+void HistogramsHandler::FillWithWeight(string name, double value, double weight) {
+  CheckHistogram(name, "");
+  histograms1D[make_pair(name, "")]->Fill(value, weight);
+  RemoveFromUnfilled(name);
+}
+
+void HistogramsHandler::FillWithWeight(string name, double valueX, double valueY, double weight) {
+  CheckHistogram2D(name, "");
+  histograms2D[make_pair(name, "")]->Fill(valueX, valueY, weight);
   RemoveFromUnfilled(name);
 }
 
@@ -189,6 +272,13 @@ void HistogramsHandler::CheckHistogram(string name, string directory) {
 void HistogramsHandler::CheckHistogram2D(string name, string directory) {
   if (!histograms2D.count(make_pair(name, directory))) {
     fatal() << "Couldn't find key: " << name << ", " << directory << " in 2D histograms map" << endl;
+    exit(1);
+  }
+}
+
+void HistogramsHandler::CheckProfile2D(string name, string variation) {
+  if (!profiles2D.count(make_pair(name, variation))) {
+    fatal() << "Couldn't find key: " << name << ", " << variation << " in 2D profiles map" << endl;
     exit(1);
   }
 }
@@ -215,7 +305,7 @@ void HistogramsHandler::SaveHistogram(HistNames names, THist *hist, TFile *outpu
     directory->cd();
   }
 
-  if constexpr (std::is_same<THist, TH2D>::value) {
+  if constexpr (std::is_same<THist, TH2D>::value || std::is_same<THist, TProfile2D>::value) {
     if (hist->GetNbinsX() * hist->GetNbinsY() > 2000 * 2000) {
       warn() << "You're creating a very large 2D histogram: " << name << " with ";
       warn() << hist->GetNbinsX() << " x " << hist->GetNbinsY() << " bins. ";
@@ -244,6 +334,7 @@ void HistogramsHandler::SaveHistograms() {
 
   for (auto &[names, hist] : histograms1D) { SaveHistogram(names, hist, outputFile); }
   for (auto &[names, hist] : histograms2D) { SaveHistogram(names, hist, outputFile); }
+  for (auto &[names, profile] : profiles2D) { SaveHistogram(names, profile, outputFile); }
 
   outputFile->Close();
 

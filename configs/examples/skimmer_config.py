@@ -35,14 +35,22 @@ eventCuts = {
 # )
 
 # See templates/config.template.py for the (collection, name, type, varexp) format.
+# fmt: off
 branchesToAdd = (
-  ("Event", "dimuonMass", "Float_t", "-1.0"),
-  ("Muon", "ptSquared", "Float_t", "Muon_pt**2"),
-  ("Muon", "ptIfGood", "Float_t", ""),
-  ("Event", "muonPt", "vector<Float_t>", ""),
+  ("Event", "dimuonMass", "Float_t"        , "-1.0"      ),
+  ("Muon" , "ptSquared" , "Float_t"        , "Muon_pt**2"),
+  ("Muon" , "ptIfGood"  , "Float_t"        , ""          ),
+  ("Event", "muonPt"    , "vector<Float_t>", ""          ),
 )
+# fmt: on
 
 # Uncomment if you want to specify event weights (e.g. from MC generator):
 # weightsBranchName = "genWeight"
 
-# redirector = "xrootd-cms.infn.it"
+# Used for bare LFN ("/store/...") inputs; defaults to TEA_XROOTD_REDIRECTOR.
+# redirector = "cms-xrd-global.cern.ch"    # or e.g. "maite.iihe.ac.be:1094"
+
+# Where output is staged to, when it does not land on a local filesystem. Defaults to
+# TEA_STAGE_URL_BASE (itself defaulting to the IIHE door); setting it here instead makes
+# a submission self-describing rather than dependent on the submitter's environment.
+# stage_url_base = "davs://maite.iihe.ac.be:2880"

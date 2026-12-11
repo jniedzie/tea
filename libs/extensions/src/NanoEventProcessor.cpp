@@ -50,9 +50,10 @@ float NanoEventProcessor::GetGenWeight(const std::shared_ptr<NanoEvent> event) {
   float weight = 1.0;
   if (weightsBranchName.empty()) { return weight; }
   try {
-    weight = event->Get(weightsBranchName);
-  } catch (const Exception &e) {
-    warn() << "NanoEventProcessor failed to get gen weight from branch: " << weightsBranchName << endl;
+    weight = event->GetAs<float>(weightsBranchName);
+  } catch (const std::exception &e) {
+    fatal() << "Cannot read configured event weight " << weightsBranchName << ": " << e.what() << endl;
+    exit(1);
   }
   return weight;
 }
@@ -223,8 +224,8 @@ map<string, float> NanoEventProcessor::GetDSAMuonEfficiencyScaleFactors(const sh
   auto &scaleFactorsManager = ScaleFactorsManager::GetInstance();
   bool firstIteration = true;
   for (auto muon : *muonCollection) {
-    vector<CorrectionArgType> args = {(float)muon->Get("pt")};
-    // vector<CorrectionArgType> args = {(double)muon->Get("pt"), (double)fabs(muon->GetAs<float>("dxyPVTraj"))};
+    vector<CorrectionArgType> args = {muon->GetAs<double>("pt")};
+    // vector<CorrectionArgType> args = {muon->GetAs<double>("pt"), (double)fabs(muon->GetAs<float>("dxyPVTraj"))};
     if (firstIteration) {
       auto weights_setup = scaleFactorsManager.GetCustomScaleFactors("DSAEff", args);
       for (auto &[name, weight] : weights_setup) { weights[name] = 1.0; }

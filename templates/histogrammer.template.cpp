@@ -34,10 +34,12 @@ int main(int argc, char **argv) {
   for (int iEvent = 0; iEvent < eventReader->GetNevents(); iEvent++) {
     auto event = eventReader->GetEvent(iEvent);  // Get the event
 
-    map<string, float> weight = {{"default", 1.0}};
+    map<string, double> weight = {{"default", 1.0}};
     histogramsHandler->SetEventWeights(weight);
 
     histogramsFiller->FillDefaultVariables(event);
+    // 2D profiles are filled manually; the handler applies the current event weights.
+    // histogramsHandler->Fill("response", x, y, response);
     // If you have a custom histograms filler, use it to fill your custom histograms for this event
     // myHistogramsFiller->Fill(event);
   }

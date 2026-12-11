@@ -83,6 +83,13 @@ jobs:
           tea_env_activate
           ctest --test-dir build --output-on-failure
 
+      - name: Run Python unit tests
+        if: matrix.correctionlib == 'with'
+        run: |
+          source environment/activate.sh
+          tea_env_activate
+          python3 -m pytest tests -q
+
   lint:
     name: Formatting
     runs-on: ubuntu-24.04
@@ -93,11 +100,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Test Python table formatter
+        run: python3 ci/test_format_python_tables.py
       - uses: pre-commit/action@v3.0.1
 
   macos:
     name: macOS (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       TEA_HOME: /tmp/tea-home
     defaults:

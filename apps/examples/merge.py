@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+from fnmatch import fnmatch
 import getpass
 import glob
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -12,23 +14,34 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
-import uuid
 
-from Logger import info
-from teaHelpers import get_facility
+from Logger import info, warn, fatal
+import teaHelpers
+from teaHelpers import (
+  ensure_root_compiler_environment,
+  eos_xrootd_url,
+  get_facility,
+  is_lfn,
+  read_url,
+  stage_dest_url,
+  validate_root_file,
+)
 
 
 DEFAULT_HADD_WORKERS = min(16, os.cpu_count() or 1)
 SCRATCH_SPACE_FACTOR = 2.5
-ROOT_VALIDATION_LOCK = threading.Lock()
+MIN_CONDOR_DISK_KIB = 1024 * 1024
 FINAL_REDUCTION_WORK_FACTOR = 3.0
 ETA_MIN_SAMPLE_SECONDS = 5.0
 ETA_MIN_SAMPLE_FRACTION = 0.02
 ETA_ADJUSTMENT_FRACTION = 0.02
 MAX_PROGRESS_PER_SECOND = 4.0
+
+MergeJob = tuple[str, str, int, str, str, str, list[str]]
 
 
 def positive_int(value):
@@ -40,7 +53,16 @@ def positive_int(value):
 
 def parse_args():
   parser = argparse.ArgumentParser(description="Merge ROOT files in batches of N.")
-  parser.add_argument("--files_config", required=True, help="Path to the files config.")
+  inputs = parser.add_mutually_exclusive_group(required=True)
+  inputs.add_argument("--files_config", help="Files config of the preceding step; merge its tree/histogram outputs.")
+  inputs.add_argument("--job-file", help=argparse.SUPPRESS)
+  parser.add_argument("--job_flavour", default="workday", help="Condor job flavour.")
+  parser.add_argument("--memory", type=float, default=2.0, help="Condor memory request in GB.")
+  parser.add_argument(
+    "--allow-incomplete",
+    action="store_true",
+    help="Merge only existing, nonempty files from the expected input list; warn about missing files and skip empty bins.",
+  )
   parser.add_argument(
     "-n",
     "--n-files-to-merge",
@@ -56,7 +78,7 @@ def parse_args():
   parser.add_argument(
     "--dry",
     action="store_true",
-    help="Print the merge plan without running hadd or submitting Condor jobs.",
+    help="Print the merge plan; with --condor also prepare submission files without submitting.",
   )
   parser.add_argument(
     "--add-hash",
@@ -170,12 +192,108 @@ def cmssw_provenance_tag(cmssw_src=None, commit_hash=None):
   return commit
 
 
-def load_files_config(config_path):
+def load_files_config(config_path, *, allow_incomplete=False):
+  previous = os.environ.get("SHIFT_ALLOW_INCOMPLETE_NANO")
+  if allow_incomplete:
+    os.environ["SHIFT_ALLOW_INCOMPLETE_NANO"] = "1"
   spec = importlib.util.spec_from_file_location("files_config", config_path)
   files_config = importlib.util.module_from_spec(spec)
   sys.modules["files_config"] = files_config
-  spec.loader.exec_module(files_config)
+  try:
+    spec.loader.exec_module(files_config)
+  finally:
+    if allow_incomplete:
+      if previous is None:
+        os.environ.pop("SHIFT_ALLOW_INCOMPLETE_NANO", None)
+      else:
+        os.environ["SHIFT_ALLOW_INCOMPLETE_NANO"] = previous
   return files_config
+
+
+def config_redirector(files_config):
+  return getattr(files_config, "redirector", None) or teaHelpers.XROOTD_REDIRECTOR
+
+
+def read_urls(file_paths, redirector):
+  return [read_url(file_path, redirector) for file_path in file_paths]
+
+
+def _xrdfs_host(redirector):
+  return redirector if redirector.startswith("root://") else f"root://{redirector}"
+
+
+def _xrdfs_list_directory(directory: str, redirector: str) -> list[tuple[str, int]]:
+  command = ["xrdfs", _xrdfs_host(redirector), "ls", "-l", directory]
+  try:
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+  except FileNotFoundError as error:
+    raise RuntimeError(f"xrdfs is not on PATH; cannot list {directory}") from error
+
+  if "result may be incomplete" in result.stderr.lower():
+    warn(f"Incomplete xrdfs listing for {directory}: {result.stderr.strip()}")
+
+  if result.returncode != 0:
+    output = f"{result.stdout}{result.stderr}"
+    if "3011" in output or "no such file" in output.lower():
+      return []
+    raise RuntimeError(f"Could not list {directory} with xrdfs: {output.strip()}")
+
+  entries = []
+  for line in result.stdout.splitlines():
+    prefix = line.split(None, 1)
+    if not prefix:
+      continue
+
+    permissions = prefix[0]
+    if permissions.startswith("d"):
+      continue
+    if re.fullmatch(r"-[rwx-]{9}", permissions):
+      maxsplit = 6
+    elif re.fullmatch(r"-[rwx-]{3}", permissions):
+      maxsplit = 4
+    else:
+      raise RuntimeError(f"Could not parse xrdfs listing for {directory}: {line}")
+
+    fields = line.split(None, maxsplit)
+    if len(fields) != maxsplit + 1:
+      raise RuntimeError(f"Could not parse xrdfs listing for {directory}: {line}")
+    try:
+      size = int(fields[3])
+    except ValueError as error:
+      raise RuntimeError(f"Could not read file size in xrdfs listing: {line}") from error
+    entries.append((fields[-1], size))
+  return entries
+
+
+def _xrdfs_size(file_path, redirector):
+  command = ["xrdfs", _xrdfs_host(redirector), "stat", file_path]
+  try:
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+  except FileNotFoundError as error:
+    raise RuntimeError(f"xrdfs is not on PATH; cannot stat {file_path}") from error
+  if result.returncode != 0:
+    return None
+  match = re.search(r"^Size:\s+(\d+)", result.stdout, re.MULTILINE)
+  return int(match.group(1)) if match else None
+
+
+def file_size(file_path, redirector):
+  if not is_lfn(file_path):
+    return os.path.getsize(file_path) if os.path.isfile(file_path) else None
+  return _xrdfs_size(file_path, redirector)
+
+
+def list_input_files(input_dir, input_file_pattern, redirector):
+  if not is_lfn(input_dir):
+    file_paths = sorted(glob.glob(os.path.join(input_dir, input_file_pattern)))
+    return file_paths, {file_path: os.path.getsize(file_path) for file_path in file_paths}
+
+  sizes = {
+    file_path: size
+    for file_path, size in _xrdfs_list_directory(input_dir, redirector)
+    if fnmatch(os.path.basename(file_path), input_file_pattern)
+  }
+  return sorted(sizes), sizes
 
 
 def chunk_files(file_paths, chunk_size):
@@ -511,41 +629,28 @@ class MergeProgress:
       info(f"Merge finished in {format_duration(elapsed)}")
 
 
-def skip_files_without_keys(file_paths):
-  import ROOT
-
+def skip_files_without_keys(file_paths, redirector=None):
   files_with_keys = []
   skipped_files = []
   uninspected_files = []
   total_files = len(file_paths)
   start_time = time.monotonic()
-  previous_error_level = ROOT.gErrorIgnoreLevel
-  ROOT.gErrorIgnoreLevel = ROOT.kError
   info(f"Checking {total_files} input ROOT files for keys...")
   if total_files:
     print_file_progress(0, total_files)
 
   try:
     for file_index, file_path in enumerate(file_paths, start=1):
-      try:
-        input_file = ROOT.TFile.Open(file_path, "READ")
-      except OSError:
-        input_file = None
-      if not input_file or input_file.IsZombie():
-        if input_file:
-          input_file.Close()
-        files_with_keys.append(file_path)
-        uninspected_files.append(file_path)
+      status = teaHelpers.classify_root_file(file_path, redirector)
+      if status == teaHelpers.ROOT_FILE_NO_KEYS:
+        skipped_files.append(file_path)
       else:
-        if input_file.GetNkeys() == 0:
-          skipped_files.append(file_path)
-        else:
-          files_with_keys.append(file_path)
-        input_file.Close()
+        files_with_keys.append(file_path)
+        if status not in (teaHelpers.ROOT_FILE_HEALTHY, teaHelpers.ROOT_FILE_RECOVERED):
+          uninspected_files.append(file_path)
 
       print_file_progress(file_index, total_files)
   finally:
-    ROOT.gErrorIgnoreLevel = previous_error_level
     if total_files:
       info("\033[0m")
   for file_path in uninspected_files:
@@ -566,6 +671,7 @@ def build_hadd_command(
   hadd_files_per_pass=None,
   hadd_workers=4,
   partial_dir=None,
+  redirector=None,
 ):
   force_option = "-fk" if preserve_input_compression else "-f"
   command = ["hadd", force_option]
@@ -573,11 +679,12 @@ def build_hadd_command(
     command.extend(["-j", str(hadd_workers)])
     if partial_dir:
       command.extend(["-d", partial_dir])
-  command.extend(["-k", "-v", "99"])
+  command.extend(["-v", "99"])
   if hadd_files_per_pass is not None:
     # hadd's -n limit includes the target file itself.
     command.extend(["-n", str(hadd_files_per_pass + 1)])
-  return [*command, output_file, *input_files]
+  # Keep bare LFNs internally; convert only for hadd.
+  return [*command, output_file, *read_urls(input_files, redirector)]
 
 
 def run_command(command):
@@ -617,44 +724,13 @@ def choose_scratch_root(required_bytes):
   return None
 
 
-def eos_xrootd_url(file_path):
-  normalized_path = os.path.normpath(file_path)
-  home_match = re.fullmatch(r"/eos/home-([^/]+)/([^/]+)(/.*)?", normalized_path)
-  if home_match:
-    instance, username, suffix = home_match.groups()
-    return f"root://eoshome-{instance}.cern.ch//eos/user/{username[0]}/{username}{suffix or ''}"
-
-  user_match = re.fullmatch(r"/eos/user/([^/]+)/([^/]+)(/.*)?", normalized_path)
-  if user_match:
-    initial, username, suffix = user_match.groups()
-    return f"root://eoshome-{initial}.cern.ch//eos/user/{initial}/{username}{suffix or ''}"
-  return None
-
-
-def validate_root_file(file_path):
-  import ROOT
-
-  with ROOT_VALIDATION_LOCK:
-    previous_error_level = ROOT.gErrorIgnoreLevel
-    ROOT.gErrorIgnoreLevel = ROOT.kFatal
-    try:
-      root_file = ROOT.TFile.Open(file_path, "READ")
-      if not root_file or root_file.IsZombie() or root_file.GetNkeys() == 0:
-        if root_file:
-          root_file.Close()
-        raise RuntimeError(f"Merged ROOT file is invalid or contains no keys: {file_path}")
-      root_file.Close()
-    finally:
-      ROOT.gErrorIgnoreLevel = previous_error_level
-
-
-def contains_top_level_tree(file_path):
+def contains_top_level_tree(file_path, redirector=None):
   import ROOT
 
   previous_error_level = ROOT.gErrorIgnoreLevel
   ROOT.gErrorIgnoreLevel = ROOT.kFatal
   try:
-    root_file = ROOT.TFile.Open(file_path, "READ")
+    root_file = ROOT.TFile.Open(read_url(file_path, redirector), "READ")
     if not root_file or root_file.IsZombie():
       if root_file:
         root_file.Close()
@@ -670,40 +746,8 @@ def contains_top_level_tree(file_path):
     ROOT.gErrorIgnoreLevel = previous_error_level
 
 
-def stage_output(local_output, output_file):
-  output_dir = os.path.dirname(output_file)
-  os.makedirs(output_dir, exist_ok=True)
-  stage_file = os.path.join(
-    output_dir,
-    f".{os.path.basename(output_file)}.stage-{uuid.uuid4().hex}",
-  )
-  stage_url = eos_xrootd_url(stage_file)
-  staged_with_xrootd = False
-
-  try:
-    if stage_url and shutil.which("xrdcp"):
-      result = subprocess.run(
-        ["xrdcp", "-f", "--cksum", "adler32", local_output, stage_url],
-        check=False,
-        capture_output=True,
-        text=True,
-      )
-      staged_with_xrootd = result.returncode == 0
-      if not staged_with_xrootd:
-        details = (result.stderr or result.stdout).strip()
-        info(
-          "xrdcp stage-out failed; falling back to a sequential filesystem copy" + (f": {details}" if details else "")
-        )
-
-    if not staged_with_xrootd:
-      shutil.copyfile(local_output, stage_file)
-    os.replace(stage_file, output_file)
-  except Exception:
-    try:
-      os.remove(stage_file)
-    except OSError:
-      pass
-    raise
+def stage_output(local_output, output_file, url_base=None):
+  teaHelpers.stage_output(local_output, output_file, url_base=url_base)
 
 
 def hadd_diagnostic_level(output_line):
@@ -755,10 +799,10 @@ def write_file(path, content):
 def get_merge_targets(files_config):
   targets = []
 
-  if hasattr(files_config, "output_hists_dir"):
+  if getattr(files_config, "output_hists_dir", ""):
     targets.append(("histograms", files_config.output_hists_dir))
 
-  if hasattr(files_config, "output_trees_dir"):
+  if getattr(files_config, "output_trees_dir", ""):
     targets.append(("trees", files_config.output_trees_dir))
 
   return targets
@@ -783,31 +827,40 @@ def collect_jobs(
   provenance_tag,
   skip_no_keys,
   input_file_pattern="*.root",
+  explicit_input_files=None,
+  redirector=None,
 ):
   jobs = []
+  file_sizes = {}
   info(f"[{merge_kind}] base dir: {base_dir}")
 
   for sample in samples:
     input_dir = build_sample_dir(base_dir, sample)
-    input_pattern = os.path.join(input_dir, input_file_pattern)
     output_dir = f"{input_dir}_merged"
 
     info(f"[{merge_kind}] sample: {sample}")
     info(f"[{merge_kind}] deduced input dir: {input_dir}")
-    info(f"[{merge_kind}] deduced input pattern: {input_pattern}")
     info(f"[{merge_kind}] deduced output dir: {output_dir}")
 
-    input_files = sorted(glob.glob(input_pattern))
-    info(f"[{merge_kind}] found {len(input_files)} files for sample {sample}")
+    if explicit_input_files is not None:
+      input_files = list(explicit_input_files)
+      sample_sizes = {path: file_size(path, redirector) for path in input_files}
+      info(f"[{merge_kind}] using {len(input_files)} explicitly listed input files")
+    else:
+      info(f"[{merge_kind}] deduced input pattern: {os.path.join(input_dir, input_file_pattern)}")
+      input_files, sample_sizes = list_input_files(input_dir, input_file_pattern, redirector)
+      info(f"[{merge_kind}] found {len(input_files)} files for sample {sample}")
 
     if not input_files:
       continue
 
     if skip_no_keys:
-      input_files = skip_files_without_keys(input_files)
+      input_files = skip_files_without_keys(input_files, redirector)
       if not input_files:
         info(f"[{merge_kind}] no files with ROOT keys remain for sample {sample}")
         continue
+
+    file_sizes.update({path: sample_sizes[path] for path in input_files})
 
     provenance_suffix = f"_{provenance_tag}" if provenance_tag else ""
     if chunk_size == -1:
@@ -818,7 +871,140 @@ def collect_jobs(
         output_file = os.path.join(output_dir, f"ntuple_{batch_index}{provenance_suffix}.root")
         jobs.append((merge_kind, sample, batch_index, input_dir, output_dir, output_file, batch_files))
 
+  return jobs, file_sizes
+
+
+def merge_file_identity(path):
+  return os.path.normpath(path) if is_lfn(path) else os.path.realpath(path)
+
+
+def collect_explicit_jobs(entries, chunk_size=-1, provenance_tag=None, skip_no_keys=False, redirector=None):
+  """Merge the preceding step's exact output paths, grouped by kind/directory."""
+  groups = {}
+  seen = set()
+  for _, tree_output, hist_output in entries:
+    for kind, path in (("trees", tree_output), ("histograms", hist_output)):
+      if not path:
+        continue
+      path = os.path.normpath(path)
+      identity = merge_file_identity(path)
+      if identity in seen:
+        raise ValueError(f"Duplicate preceding-step output: {path}")
+      seen.add(identity)
+      groups.setdefault((kind, os.path.dirname(path)), []).append(path)
+
+  jobs = []
+  provenance_suffix = f"_{provenance_tag}" if provenance_tag else ""
+  for (kind, input_dir), paths in sorted(groups.items()):
+    paths = sorted(paths)
+    if skip_no_keys:
+      paths = skip_files_without_keys(paths, redirector)
+    if not paths:
+      continue
+    output_dir = f"{input_dir}_merged" if input_dir else "./_merged"
+    batches = [paths] if chunk_size == -1 else chunk_files(paths, chunk_size)
+    for batch_index, inputs in enumerate(batches):
+      output = os.path.join(output_dir, f"ntuple_{batch_index}{provenance_suffix}.root")
+      jobs.append((kind, input_dir, batch_index, input_dir, output_dir, output, inputs))
+  if seen.intersection(merge_file_identity(job[5]) for job in jobs):
+    raise ValueError("Merge outputs must be separate from input files")
   return jobs
+
+
+def collect_input_group_jobs(groups, chunk_size=-1, provenance_tag=None, skip_no_keys=False, redirector=None):
+  """Batch exact raw inputs into explicitly selected output directories."""
+  jobs = []
+  seen = set()
+  suffix = f"_{provenance_tag}" if provenance_tag else ""
+  output_dirs = set()
+  for output_dir, paths in sorted(groups.items()):
+    output_dir = os.path.normpath(output_dir)
+    output_identity = merge_file_identity(output_dir)
+    if output_identity in output_dirs:
+      raise ValueError(f"Duplicate merge output directory: {output_dir}")
+    output_dirs.add(output_identity)
+    inputs = sorted(os.path.normpath(path) for path in paths)
+    for path in inputs:
+      identity = merge_file_identity(path)
+      if identity in seen:
+        raise ValueError(f"Duplicate merge input: {path}")
+      seen.add(identity)
+    if skip_no_keys:
+      inputs = skip_files_without_keys(inputs, redirector)
+    if not inputs:
+      continue
+    batches = [inputs] if chunk_size == -1 else chunk_files(inputs, chunk_size)
+    for index, batch in enumerate(batches):
+      output = os.path.join(output_dir, f"ntuple_{index}{suffix}.root")
+      jobs.append(("trees", output_dir, index, "", output_dir, output, batch))
+  if seen.intersection(merge_file_identity(job[5]) for job in jobs):
+    raise ValueError("Merge outputs must be separate from input files")
+  return jobs
+
+
+def select_available_jobs(jobs, allow_incomplete, redirector=None):
+  """Check the expected inventory before starting any local or Condor merge."""
+  available = {}
+  for job in jobs:
+    for path in job[-1]:
+      if path not in available:
+        try:
+          size = file_size(path, redirector)
+          available[path] = size is not None and size > 0
+        except FileNotFoundError:
+          available[path] = False
+  missing = [path for path, present in available.items() if not present]
+  if missing and not allow_incomplete:
+    raise RuntimeError(
+      f"Histogram production is incomplete: {len(missing)} missing/empty inputs; "
+      f"first: {missing[0]}. No merge jobs submitted or started. "
+      "Use --allow-incomplete to merge only the available files."
+    )
+  selected = []
+  incomplete = {}
+  for job in jobs:
+    inputs = [path for path in job[-1] if available[path]]
+    if len(inputs) != len(job[-1]):
+      output = Path(job[5])
+      production = output.parent.parent
+      bin_name = production.name.rsplit("_", 1)[-1]
+      if output.parent.name == "histograms_merged" and re.fullmatch(r"[0-9.]+to(?:[0-9.]+|-1|inf)", bin_name):
+        incomplete.setdefault(production.parent.name, []).append(bin_name)
+      else:
+        incomplete.setdefault(output.parent.name, [])
+    if inputs:
+      selected.append((*job[:-1], inputs))
+  if incomplete:
+    warn(
+      "Incomplete histogram productions:\n"
+      + "\n".join(f"  {process}: {', '.join(bins)}" if bins else f"  {process}" for process, bins in incomplete.items())
+    )
+  return selected
+
+
+def run_condor_merge(job):
+  """Use the existing hadd and ROOT checks, with local output and EOS publication."""
+  ensure_root_compiler_environment()
+  output = job["output_file"]
+  redirector = job.get("redirector")
+  inputs = [eos_xrootd_url(path) or read_url(path, redirector) for path in job["input_files"]]
+  # Check every planned input; hadd -k would otherwise silently skip bad files.
+  for path in inputs:
+    validate_root_file(path)
+  with tempfile.TemporaryDirectory(prefix="tea_merge_") as scratch:
+    local_output = os.path.join(scratch, os.path.basename(output))
+    command = build_hadd_command(
+      local_output, inputs, job["preserve_input_compression"], job["hadd_files_per_pass"], job["hadd_workers"], scratch
+    )
+    run_command(command)
+    validate_root_file(local_output)
+    remote = eos_xrootd_url(output)
+    if remote:
+      host, path = remote.split("//", 2)[1:]
+      run_command(["xrdfs", "root://" + host, "mkdir", "-p", os.path.dirname("/" + path)])
+      run_command(["xrdcp", "--force", "--posc", "--cksum", "adler32", local_output, remote])
+    else:
+      stage_output(local_output, output, url_base=job.get("stage_url_base"))
 
 
 def print_job_summary(jobs, use_condor):
@@ -836,6 +1022,34 @@ def print_job_summary(jobs, use_condor):
       info(f"    input: {input_file}")
 
 
+STAGE_SNIPPET = (
+  "import sys; sys.path.insert(0, {helpers_dir!r}); import teaHelpers; "
+  "teaHelpers.stage_output(sys.argv[1], sys.argv[2], url_base={url_base!r})"
+)
+
+
+def stage_command(output_file, url_base):
+  helpers_dir = os.path.dirname(os.path.abspath(teaHelpers.__file__))
+  return [
+    sys.executable,
+    "-c",
+    STAGE_SNIPPET.format(helpers_dir=helpers_dir, url_base=url_base),
+    "$work_dir/" + os.path.basename(output_file),
+    output_file,
+  ]
+
+
+def shell_command(arguments, expanded):
+  return " ".join(f'"{argument}"' if argument == expanded else shlex.quote(argument) for argument in arguments)
+
+
+def absolute_local_path(path):
+  """Keep relative local paths tied to the submission cwd when workers change cwd."""
+  if os.path.isabs(path) or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path):
+    return path
+  return os.path.abspath(path)
+
+
 def create_condor_job(
   condor_dir,
   merge_kind,
@@ -846,41 +1060,87 @@ def create_condor_job(
   preserve_input_compression,
   hadd_files_per_pass,
   hadd_workers,
+  redirector=None,
+  stage_url_base=None,
 ):
-  safe_sample = sample.replace("/", "_")
+  safe_sample = re.sub(r"[^A-Za-z0-9_.-]", "_", sample)
   script_path = os.path.join(condor_dir, f"{merge_kind}_{safe_sample}_{batch_index}.sh")
-  hadd_command = build_hadd_command(
-    output_file,
-    input_files,
-    preserve_input_compression,
-    hadd_files_per_pass,
-    hadd_workers,
+  job_path = script_path.removesuffix(".sh") + ".json"
+  write_file(
+    job_path,
+    json.dumps(
+      dict(
+        output_file=absolute_local_path(output_file),
+        input_files=[absolute_local_path(path) for path in input_files],
+        preserve_input_compression=preserve_input_compression,
+        hadd_files_per_pass=hadd_files_per_pass,
+        hadd_workers=hadd_workers,
+        redirector=redirector,
+        stage_url_base=stage_url_base,
+      )
+    ),
   )
+  tea_dir = Path(__file__).resolve().parents[2]
+  # Match SubmissionManager's captured runtime; worker startup must not install
+  # or refresh the shared environment while other jobs are using it.
+  python_path = os.pathsep.join(str(tea_dir / "pylibs" / name) for name in ("logger", "helpers"))
+  libraries = os.pathsep.join(
+    [os.path.join(sys.prefix, "lib"), os.path.join(sysconfig.get_path("platlib"), "correctionlib", "lib")]
+  )
+  runtime_setup = [
+    f'export PATH={shlex.quote(os.path.dirname(sys.executable))}:"$PATH"',
+    f"export PYTHONPATH={shlex.quote(python_path)}",
+    f"export LD_LIBRARY_PATH={shlex.quote(libraries)}",
+  ]
+  if os.environ.get("CONDA_BUILD_SYSROOT"):
+    runtime_setup.append("export CONDA_BUILD_SYSROOT=" + shlex.quote(os.environ["CONDA_BUILD_SYSROOT"]))
+  for key in (
+    "TEA_GFAL_DOOR",
+    "TEA_DCACHE_LOCAL_PREFIX",
+    "TEA_STAGE_URL_BASE",
+    "TEA_STAGE_LFN_PREFIX",
+    "TEA_XROOTD_REDIRECTOR",
+    "X509_USER_PROXY",
+  ):
+    if key in os.environ:
+      runtime_setup.append(f"export {key}={shlex.quote(os.environ[key])}")
 
   script_content = "\n".join(
     [
       "#!/bin/bash",
-      "set -e",
-      "touch condor_dummy.out",
-      f"mkdir -p {shlex.quote(os.path.dirname(output_file))}",
-      shlex.join(hadd_command),
+      "set -euo pipefail",
+      'job_sandbox="$PWD"',
+      "unset PYTHONPATH PYTHONHOME LD_LIBRARY_PATH LD_PRELOAD ROOTSYS",
+      *runtime_setup,
+      f"exec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} "
+      f'--job-file "$job_sandbox/{os.path.basename(job_path)}"',
       "",
     ]
   )
   write_file(script_path, script_content)
   os.chmod(script_path, 0o755)
-  return script_path
+  return script_path, job_path
 
 
 def submit_condor_jobs(
-  condor_dir,
-  jobs,
-  preserve_input_compression,
-  hadd_files_per_pass,
-  hadd_workers,
-):
+  condor_dir: str,
+  jobs: list[MergeJob],
+  input_file_sizes: dict[str, int],
+  preserve_input_compression: bool,
+  hadd_files_per_pass: int | None,
+  hadd_workers: int,
+  redirector: str | None = None,
+  stage_url_base: str | None = None,
+  job_flavour="workday",
+  memory=2.0,
+  dry=False,
+) -> None:
   os.makedirs(condor_dir, exist_ok=True)
   facility = get_facility()
+
+  peak_input_bytes = max(sum(input_file_sizes[path] for path in job[-1]) for job in jobs)
+  estimated_disk_kib = (int(SCRATCH_SPACE_FACTOR * peak_input_bytes) + 1023) // 1024
+  required_disk_kib = max(MIN_CONDOR_DISK_KIB, estimated_disk_kib)
 
   executable_paths = [
     create_condor_job(
@@ -893,18 +1153,25 @@ def submit_condor_jobs(
       preserve_input_compression,
       hadd_files_per_pass,
       hadd_workers,
+      redirector,
+      stage_url_base,
     )
     for merge_kind, sample, batch_index, _, _, output_file, input_files in jobs
   ]
 
   submit_lines = [
     "universe = vanilla",
-    "getenv = True",
+    "getenv = False",
     "executable = $(script)",
+    f"initialdir = {condor_dir}",
     f"log = {condor_dir}/$(ClusterId).$(ProcId).log",
     f"output = {condor_dir}/$(ClusterId).$(ProcId).out",
     f"error = {condor_dir}/$(ClusterId).$(ProcId).err",
     f"request_cpus = {hadd_workers}",
+    f"request_disk = {required_disk_kib}K",
+    f"request_memory = {memory} GB",
+    f'+JobFlavour = "{job_flavour}"',
+    "on_exit_hold = (ExitBySignal =?= True) || (ExitCode =!= 0)",
   ]
 
   if facility == "lxplus":
@@ -912,7 +1179,8 @@ def submit_condor_jobs(
       [
         "should_transfer_files = YES",
         "when_to_transfer_output = ON_EXIT",
-        "transfer_output_files = condor_dummy.out",
+        "transfer_input_files = $(job_config)",
+        'transfer_output_files = ""',
       ]
     )
   else:
@@ -920,8 +1188,8 @@ def submit_condor_jobs(
 
   submit_lines.extend(
     [
-      "queue script from (",
-      *executable_paths,
+      "queue script, job_config from (",
+      *(f"{script} {config}" for script, config in executable_paths),
       ")",
       "",
     ]
@@ -931,11 +1199,9 @@ def submit_condor_jobs(
   submit_content = "\n".join(submit_lines)
   write_file(submit_path, submit_content)
 
-  command = ["condor_submit", submit_path]
-  if facility == "lxplus":
-    command = ["condor_submit", "-spool", submit_path]
-
-  run_command(command)
+  info(f"Prepared Condor merge submission: {submit_path}")
+  if not dry:
+    run_command(["condor_submit", submit_path])
 
 
 def run_jobs_locally(
@@ -946,9 +1212,12 @@ def run_jobs_locally(
   hadd_workers,
   show_hadd_output,
   scratch_root,
+  redirector=None,
+  stage_url_base=None,
 ):
   for _, _, _, _, output_dir, output_file, input_files in merge_jobs:
-    os.makedirs(output_dir, exist_ok=True)
+    if not is_lfn(output_dir):
+      os.makedirs(output_dir, exist_ok=True)
     job_workers = min(hadd_workers, len(input_files))
     work_dir = None
     partial_dir = None
@@ -972,6 +1241,7 @@ def run_jobs_locally(
         hadd_files_per_pass,
         job_workers,
         partial_dir,
+        redirector,
       )
       run_hadd(
         command,
@@ -984,7 +1254,7 @@ def run_jobs_locally(
       validate_root_file(working_output)
       if scratch_root:
         merge_progress.mark_staging(output_file)
-        stage_output(working_output, output_file)
+        stage_output(working_output, output_file, stage_url_base)
       merge_progress.complete_output(output_file, len(input_files))
       job_succeeded = True
     finally:
@@ -999,6 +1269,9 @@ def run_jobs_locally(
 
 def main():
   args = parse_args()
+  if args.job_file:
+    run_condor_merge(json.loads(Path(args.job_file).read_text()))
+    return
   if not args.add_hash and (args.cmssw_src or args.commit_hash):
     raise ValueError("--cmssw-src and --commit-hash require --add-hash")
   provenance_tag = None
@@ -1006,18 +1279,78 @@ def main():
     provenance_tag = cmssw_provenance_tag(args.cmssw_src, args.commit_hash)
     info(f"CMSSW provenance tag: {provenance_tag}")
 
-  files_config = load_files_config(args.files_config)
+  files_config = load_files_config(args.files_config, allow_incomplete=args.allow_incomplete)
+  redirector = config_redirector(files_config)
+  stage_url_base = getattr(files_config, "stage_url_base", "") or None
   samples = files_config.samples if hasattr(files_config, "samples") else [""]
   input_file_pattern = getattr(files_config, "input_file_pattern", "*.root")
   if os.path.basename(input_file_pattern) != input_file_pattern:
     raise ValueError("input_file_pattern must be a basename glob, not a path")
+
+  explicit_input_files = getattr(files_config, "input_files", None)
+  if explicit_input_files is not None:
+    if hasattr(files_config, "samples") and list(files_config.samples) != [""]:
+      raise ValueError("input_files cannot be combined with an explicit samples list")
+    explicit_input_files = sorted(explicit_input_files)
+    if not explicit_input_files:
+      raise ValueError("input_files must be a non-empty list of file paths")
+    missing_files = [path for path in explicit_input_files if file_size(path, redirector) is None]
+    if missing_files:
+      raise ValueError(f"input_files lists {len(missing_files)} file(s) that do not exist: {missing_files[:5]}")
+    resolved_files = [path if is_lfn(path) else os.path.realpath(path) for path in explicit_input_files]
+    seen_files = set()
+    duplicate_files = set()
+    for path in resolved_files:
+      if path in seen_files:
+        duplicate_files.add(path)
+      seen_files.add(path)
+    duplicate_files = sorted(duplicate_files)
+    if duplicate_files:
+      raise ValueError(
+        f"input_files lists {len(duplicate_files)} file(s) more than once (after resolving "
+        f"symlinks), which would double-count events: {duplicate_files[:5]}"
+      )
+
   merge_targets = get_merge_targets(files_config)
-  if not merge_targets:
-    raise ValueError("files_config must define output_hists_dir and/or output_trees_dir")
+  explicit_inputs = hasattr(files_config, "input_output_file_list") or hasattr(
+    files_config, "get_input_output_file_lists"
+  )
+  raw_groups = hasattr(files_config, "merge_input_groups")
+  if raw_groups and (explicit_inputs or merge_targets):
+    raise ValueError("merge_input_groups cannot be combined with preceding-step outputs")
+  if args.n_files_to_merge != -1 and args.n_files_to_merge < 1:
+    raise ValueError("--n-files-to-merge must be -1 or a positive integer")
+  if not merge_targets and not explicit_inputs and not raw_groups:
+    raise ValueError("files_config must define preceding-step tree/histogram outputs")
+
+  if explicit_input_files is not None and len(merge_targets) != 1:
+    raise ValueError("input_files can only be combined with exactly one of output_hists_dir/output_trees_dir")
 
   jobs_by_kind = []
-  for merge_kind, base_dir in merge_targets:
-    jobs = collect_jobs(
+  input_file_sizes = {}
+  if raw_groups:
+    jobs_by_kind.append(
+      (
+        "trees",
+        "",
+        collect_input_group_jobs(
+          files_config.merge_input_groups, args.n_files_to_merge, provenance_tag, args.skip_no_keys, redirector
+        ),
+      )
+    )
+  if explicit_inputs:
+    entries = (
+      files_config.input_output_file_list
+      if hasattr(files_config, "input_output_file_list")
+      else [entry for group in files_config.get_input_output_file_lists() for entry in group]
+    )
+    explicit_jobs = collect_explicit_jobs(entries, args.n_files_to_merge, provenance_tag, args.skip_no_keys, redirector)
+    for kind in sorted({job[0] for job in explicit_jobs}):
+      jobs_by_kind.append((kind, "", [job for job in explicit_jobs if job[0] == kind]))
+  # Exact per-file outputs take precedence over directory discovery, matching
+  # the submitter's input_output_file_list contract and excluding stale files.
+  for merge_kind, base_dir in [] if explicit_inputs else merge_targets:
+    jobs, file_sizes = collect_jobs(
       samples,
       base_dir,
       merge_kind,
@@ -1025,42 +1358,67 @@ def main():
       provenance_tag,
       args.skip_no_keys,
       input_file_pattern,
+      explicit_input_files,
+      redirector,
     )
+    input_file_sizes.update(file_sizes)
     if jobs:
       jobs_by_kind.append((merge_kind, base_dir, jobs))
 
+  if (explicit_inputs or raw_groups) and (not args.dry or args.allow_incomplete):
+    # Check the entire inventory before any submission, then freeze that subset.
+    selected = select_available_jobs(
+      [job for _, _, group in jobs_by_kind for job in group], args.allow_incomplete, redirector
+    )
+    jobs_by_kind = [(kind, base, [job for job in selected if job[0] == kind]) for kind, base, _ in jobs_by_kind]
+    jobs_by_kind = [(kind, base, group) for kind, base, group in jobs_by_kind if group]
+
   jobs = [job for _, _, merge_jobs in jobs_by_kind for job in merge_jobs]
+  for job in jobs:
+    for input_file in job[-1]:
+      if input_file not in input_file_sizes:
+        input_file_sizes[input_file] = file_size(input_file, redirector) or 0
 
   if not jobs:
     info("No input files found to merge.")
     return
 
   if args.dry:
-    print_job_summary(jobs, args.condor)
-    return
+    if not args.condor:
+      print_job_summary(jobs, False)
+      return
 
   if args.condor:
-    condor_base_dir = os.path.join("tmp", "condor_merge")
-    os.makedirs(condor_base_dir, exist_ok=True)
+    staging_root = os.path.abspath(os.path.join("tmp", "condor_merge"))
+    if get_facility() == "lxplus" and not os.path.realpath(staging_root).startswith("/afs/"):
+      raise RuntimeError("CERN Condor merge submission files must be on AFS")
+    os.makedirs(staging_root, exist_ok=True)
+    condor_base_dir = tempfile.mkdtemp(prefix="merge_", dir=staging_root)
 
     for merge_kind, _, merge_jobs in jobs_by_kind:
       submit_condor_jobs(
         os.path.join(condor_base_dir, merge_kind),
         merge_jobs,
+        input_file_sizes,
         args.preserve_input_compression,
         args.hadd_files_per_pass,
         args.hadd_workers,
+        redirector,
+        stage_url_base,
+        args.job_flavour,
+        args.memory,
+        args.dry,
       )
     return
 
   input_files = [input_file for job in jobs for input_file in job[-1]]
-  job_input_sizes = {job[5]: sum(os.path.getsize(input_file) for input_file in job[-1]) for job in jobs}
+  job_input_sizes = {job[5]: sum(input_file_sizes[input_file] for input_file in job[-1]) for job in jobs}
   output_expected_sizes = {}
   for _, _, merge_jobs in jobs_by_kind:
-    contains_trees = contains_top_level_tree(merge_jobs[0][-1][0])
+    contains_trees = contains_top_level_tree(merge_jobs[0][-1][0], redirector)
     for job in merge_jobs:
       output_expected_sizes[job[5]] = (
-        job_input_sizes[job[5]] if contains_trees else max(os.path.getsize(input_file) for input_file in job[-1])
+        job_input_sizes[job[5]] if contains_trees else max(input_file_sizes[input_file] for input_file in job[-1])
       )
   expected_output_size = sum(output_expected_sizes.values())
   peak_input_size = sum(max(job_input_sizes[job[5]] for job in merge_jobs) for _, _, merge_jobs in jobs_by_kind)
@@ -1071,6 +1429,16 @@ def main():
       f"Using local merge scratch: {scratch_root} ({format_file_size(required_scratch_bytes)} estimated requirement)"
     )
   else:
+    # Remote outputs require scratch; writing an LFN locally does not publish it.
+    remote_outputs = [job[5] for job in jobs if stage_dest_url(job[5], stage_url_base) is not None]
+    if remote_outputs:
+      raise RuntimeError(
+        f"{len(remote_outputs)} merge output(s) publish to remote storage (e.g. {remote_outputs[0]}), "
+        f"which requires local scratch to merge into first, but no scratch location has "
+        f"{format_file_size(required_scratch_bytes)} free "
+        f"(SCRATCH_SPACE_FACTOR={SCRATCH_SPACE_FACTOR} x {format_file_size(peak_input_size)} peak input). "
+        f"Set TMPDIR to a larger filesystem, or merge fewer files per output with -n."
+      )
     info("Local scratch is unavailable or too small; merging in the output directory")
   info(f"Using up to {args.hadd_workers} hadd worker processes per merge")
 
@@ -1095,6 +1463,8 @@ def main():
           args.hadd_workers,
           args.show_hadd_output,
           scratch_root,
+          redirector,
+          stage_url_base,
         )
         for _, _, merge_jobs in jobs_by_kind
       ]
@@ -1105,5 +1475,14 @@ def main():
     merge_progress.finish(merge_succeeded)
 
 
+def cli():
+  try:
+    main()
+  except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as error:
+    fatal(f"FATAL: Merge failed: {error}")
+    return 1
+  return 0
+
+
 if __name__ == "__main__":
-  main()
+  raise SystemExit(cli())
