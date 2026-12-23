@@ -40,6 +40,9 @@ class Multitype {
     return object->GetFloat(branchName);
   }
   operator Double_t() {
+    // Widen Float_t branches, so that a float branch can still be passed where a double is expected
+    // (e.g. HistogramsHandler::Fill(std::string, double)), as before Double_t support was added.
+    if (getBranchType() == "Float_t") return object->GetFloat(branchName);
     checkType("Double_t");
     return object->GetDouble(branchName);
   }
@@ -63,6 +66,14 @@ class Multitype {
  private:
   T *object;
   std::string branchName;
+
+  std::string getBranchType() {
+    if (object->valuesTypes.find(branchName) != object->valuesTypes.end()) return object->valuesTypes.at(branchName);
+    if (object->customValuesTypes.find(branchName) != object->customValuesTypes.end()) {
+      return object->customValuesTypes.at(branchName);
+    }
+    return "";
+  }
 
   void checkType(std::string typeName) {
     std::string branchType;
