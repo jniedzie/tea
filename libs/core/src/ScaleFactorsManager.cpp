@@ -499,12 +499,12 @@ float ScaleFactorsManager::EvaluateCorrectionArgs(const std::string &name,
 
     if (msg.find("inputs") != std::string::npos) {
       fatal() << "Expected inputs:\n";
-      for (auto corr : corrections[name]->inputs()) { fatal() << corr.name() << "\t" << corr.description() << "\n"; }
+      for (auto corr : corrections[name]->inputs()) { fatal() << corr.name() << "\t" << corr.description() << endl; }
       exit(1);
     }
 
     if (msg.find("bounds") == std::string::npos) {
-      fatal() << "Unhandled correctionlib error: " << msg << "\n";
+      fatal() << "Unhandled correctionlib error: " << msg << endl;
       exit(1);
     }
 
